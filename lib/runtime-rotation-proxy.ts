@@ -1006,6 +1006,9 @@ export async function startRuntimeRotationProxy(
 					now(),
 				);
 				if (nearExhaustionWaitMs > 0) {
+					// The upstream response is already established. Let this request drain on
+					// the selected account, but keep new prompts and other sessions from
+					// starting fresh work on quota that is about to run out.
 					accountManager.markRateLimitedWithReason(
 						refreshed.account,
 						nearExhaustionWaitMs,

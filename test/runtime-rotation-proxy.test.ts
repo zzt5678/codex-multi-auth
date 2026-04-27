@@ -686,6 +686,91 @@ describe("runtime rotation proxy", () => {
 		).toBeTypeOf("number");
 	});
 
+	it("drains the current session response before rotating its next prompt", async () => {
+		const now = Date.now();
+		const accountManager = new AccountManager(undefined, createStorage(now));
+		const { calls, fetchImpl } = createRecordingFetch((_call, attempt) =>
+			textEventStream(`data: session-${attempt}\n\n`, {
+				"x-codex-primary-used-percent": attempt === 1 ? "95" : "10",
+				"x-codex-primary-reset-after-seconds": "60",
+			}),
+		);
+		const proxy = await startProxy({ accountManager, fetchImpl });
+		const body = {
+			model: "gpt-5-codex",
+			stream: true,
+			metadata: { session_id: "thread-a" },
+		};
+
+		const firstResponse = await postResponses(proxy, body);
+		const firstBody = await firstResponse.text();
+		const secondResponse = await postResponses(proxy, body);
+		const secondBody = await secondResponse.text();
+
+		expect(firstBody).toBe("data: session-1\n\n");
+		expect(secondBody).toBe("data: session-2\n\n");
+		expect(calls.map((call) => call.headers.get(OPENAI_HEADERS.ACCOUNT_ID))).toEqual([
+			"acc_1",
+			"acc_2",
+		]);
+	});
+
+	it("routes other sessions away while a near-exhausted response is still draining", async () => {
+		const now = Date.now();
+		const accountManager = new AccountManager(undefined, createStorage(now));
+		let finishFirstResponse: (() => void) | undefined;
+		const firstResponseFinished = new Promise<void>((resolve) => {
+			finishFirstResponse = resolve;
+		});
+		const encoder = new TextEncoder();
+		const { calls, fetchImpl } = createRecordingFetch((_call, attempt) => {
+			if (attempt === 1) {
+				return new Response(
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(encoder.encode("data: draining\n\n"));
+							void firstResponseFinished.then(() => controller.close());
+						},
+					}),
+					{
+						status: HTTP_STATUS.OK,
+						headers: {
+							"content-type": "text/event-stream",
+							"x-codex-primary-used-percent": "95",
+							"x-codex-primary-reset-after-seconds": "60",
+						},
+					},
+				);
+			}
+			return textEventStream("data: other-thread\n\n");
+		});
+		const proxy = await startProxy({ accountManager, fetchImpl });
+
+		const firstResponse = await postResponses(proxy, {
+			model: "gpt-5-codex",
+			stream: true,
+			metadata: { session_id: "thread-a" },
+		});
+		const firstReader = firstResponse.body?.getReader();
+		expect(firstReader).toBeDefined();
+		expect(await firstReader?.read()).toMatchObject({ done: false });
+
+		const secondResponse = await postResponses(proxy, {
+			model: "gpt-5-codex",
+			stream: true,
+			metadata: { session_id: "thread-b" },
+		});
+		const secondBody = await secondResponse.text();
+		finishFirstResponse?.();
+		expect(await firstReader?.read()).toMatchObject({ done: true });
+
+		expect(secondBody).toBe("data: other-thread\n\n");
+		expect(calls.map((call) => call.headers.get(OPENAI_HEADERS.ACCOUNT_ID))).toEqual([
+			"acc_1",
+			"acc_2",
+		]);
+	});
+
 	it("pins repeated session requests to the first served account", async () => {
 		const now = Date.now();
 		const accountManager = new AccountManager(undefined, createStorage(now, 3));

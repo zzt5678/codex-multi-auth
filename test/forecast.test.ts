@@ -545,6 +545,110 @@ describe("forecast helpers", () => {
 		expect(recommendation.recommendedIndex).toBe(3);
 	});
 
+	it("prefers ready accounts with earlier weekly quota resets", () => {
+		const now = 1_700_000_000_000;
+		const earlierWeeklyReset = now + 2 * 24 * 60 * 60 * 1000;
+		const laterWeeklyReset = now + 5 * 24 * 60 * 60 * 1000;
+		const results = evaluateForecastAccounts([
+			{
+				index: 0,
+				now,
+				isCurrent: true,
+				account: {
+					refreshToken: "later-weekly-reset",
+					addedAt: now - 1_000,
+					lastUsed: now - 1_000,
+				},
+				liveQuota: {
+					status: 200,
+					model: "gpt-5-codex",
+					primary: { usedPercent: 10, windowMinutes: 300 },
+					secondary: {
+						usedPercent: 10,
+						windowMinutes: 10080,
+						resetAtMs: laterWeeklyReset,
+					},
+				},
+			},
+			{
+				index: 1,
+				now,
+				isCurrent: false,
+				account: {
+					refreshToken: "earlier-weekly-reset",
+					addedAt: now - 1_000,
+					lastUsed: now - 1_000,
+				},
+				liveQuota: {
+					status: 200,
+					model: "gpt-5-codex",
+					primary: { usedPercent: 10, windowMinutes: 300 },
+					secondary: {
+						usedPercent: 10,
+						windowMinutes: 10080,
+						resetAtMs: earlierWeeklyReset,
+					},
+				},
+			},
+		]);
+
+		const recommendation = recommendForecastAccount(results);
+		expect(results[0]?.weeklyResetAtMs).toBe(laterWeeklyReset);
+		expect(results[1]?.weeklyResetAtMs).toBe(earlierWeeklyReset);
+		expect(recommendation.recommendedIndex).toBe(1);
+	});
+
+	it("keeps delayed accounts below ready accounts even with earlier weekly resets", () => {
+		const now = 1_700_000_000_000;
+		const results = evaluateForecastAccounts([
+			{
+				index: 0,
+				now,
+				isCurrent: false,
+				account: {
+					refreshToken: "delayed-earlier-weekly-reset",
+					addedAt: now - 1_000,
+					lastUsed: now - 1_000,
+				},
+				liveQuota: {
+					status: 200,
+					model: "gpt-5-codex",
+					primary: { usedPercent: 10, windowMinutes: 300 },
+					secondary: {
+						usedPercent: 99,
+						windowMinutes: 10080,
+						resetAtMs: now + 24 * 60 * 60 * 1000,
+					},
+				},
+			},
+			{
+				index: 1,
+				now,
+				isCurrent: false,
+				account: {
+					refreshToken: "ready-later-weekly-reset",
+					addedAt: now - 1_000,
+					lastUsed: now - 1_000,
+				},
+				liveQuota: {
+					status: 200,
+					model: "gpt-5-codex",
+					primary: { usedPercent: 10, windowMinutes: 300 },
+					secondary: {
+						usedPercent: 10,
+						windowMinutes: 10080,
+						resetAtMs: now + 6 * 24 * 60 * 60 * 1000,
+					},
+				},
+			},
+		]);
+
+		const recommendation = recommendForecastAccount(results);
+		expect(results[0]?.availability).toBe("delayed");
+		expect(results[1]?.availability).toBe("ready");
+		expect(recommendation.recommendedIndex).toBe(1);
+	});
+
 	it("returns null recommendation when all candidates are disabled or hard-failed", () => {
 		const now = 1_700_000_000_000;
 		const results = evaluateForecastAccounts([

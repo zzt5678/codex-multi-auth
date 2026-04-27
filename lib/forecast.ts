@@ -24,6 +24,7 @@ export interface ForecastAccountResult {
 	riskScore: number;
 	riskLevel: ForecastRiskLevel;
 	waitMs: number;
+	weeklyResetAtMs?: number;
 	reasons: string[];
 	hardFailure: boolean;
 	disabled: boolean;
@@ -42,6 +43,7 @@ export interface ForecastExplanationAccount {
 	riskScore: number;
 	riskLevel: ForecastRiskLevel;
 	waitMs: number;
+	weeklyResetAtMs?: number;
 	reasons: string[];
 	selected: boolean;
 }
@@ -122,6 +124,68 @@ function getLiveQuotaWaitMs(snapshot: CodexQuotaSnapshot, now: number): number {
 	return waits.length > 0 ? Math.max(...waits) : 0;
 }
 
+function getValidFutureTimestamp(value: unknown, now: number): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > now
+		? value
+		: undefined;
+}
+
+function getAccountWeeklyResetAtMs(
+	account: AccountMetadataV3,
+	now: number,
+): number | undefined {
+	const times = account.rateLimitResetTimes;
+	if (!times) return undefined;
+
+	let resetAt: number | undefined;
+	for (const [key, value] of Object.entries(times)) {
+		const candidate = getValidFutureTimestamp(value, now);
+		if (candidate === undefined) continue;
+		const normalizedKey = key.toLowerCase();
+		if (
+			!normalizedKey.includes("7d") &&
+			!normalizedKey.includes("weekly") &&
+			!normalizedKey.includes("secondary")
+		) {
+			continue;
+		}
+		if (resetAt === undefined || candidate < resetAt) {
+			resetAt = candidate;
+		}
+	}
+	return resetAt;
+}
+
+function getLiveQuotaWeeklyResetAtMs(
+	snapshot: CodexQuotaSnapshot | undefined,
+	now: number,
+): number | undefined {
+	if (!snapshot) return undefined;
+	const resetAt = getValidFutureTimestamp(snapshot.secondary.resetAtMs, now);
+	if (resetAt === undefined) return undefined;
+	const windowMinutes = snapshot.secondary.windowMinutes;
+	if (
+		typeof windowMinutes === "number" &&
+		Number.isFinite(windowMinutes) &&
+		windowMinutes > 0 &&
+		windowMinutes < 24 * 60
+	) {
+		return undefined;
+	}
+	return resetAt;
+}
+
+function resolveWeeklyResetAtMs(
+	account: AccountMetadataV3,
+	quota: CodexQuotaSnapshot | undefined,
+	now: number,
+): number | undefined {
+	return (
+		getLiveQuotaWeeklyResetAtMs(quota, now) ??
+		getAccountWeeklyResetAtMs(account, now)
+	);
+}
+
 function describeQuotaUsage(
 	label: string,
 	usedPercent: number | undefined,
@@ -163,6 +227,7 @@ export function evaluateForecastAccount(
 	let waitMs = 0;
 	let hardFailure = false;
 	const disabled = account.enabled === false;
+	const weeklyResetAtMs = resolveWeeklyResetAtMs(account, input.liveQuota, now);
 
 	if (disabled) {
 		availability = "unavailable";
@@ -271,6 +336,7 @@ export function evaluateForecastAccount(
 		riskScore: finalRisk,
 		riskLevel: getRiskLevel(finalRisk),
 		waitMs: Math.max(0, Math.floor(waitMs)),
+		weeklyResetAtMs,
 		reasons,
 		hardFailure,
 		disabled,
@@ -302,6 +368,16 @@ function compareForecastResults(
 		a.waitMs !== b.waitMs
 	) {
 		return a.waitMs - b.waitMs;
+	}
+
+	if (
+		a.availability === "ready" &&
+		b.availability === "ready" &&
+		a.weeklyResetAtMs !== b.weeklyResetAtMs
+	) {
+		if (a.weeklyResetAtMs === undefined) return 1;
+		if (b.weeklyResetAtMs === undefined) return -1;
+		return a.weeklyResetAtMs - b.weeklyResetAtMs;
 	}
 
 	if (a.riskScore !== b.riskScore) {
@@ -381,6 +457,7 @@ export function buildForecastExplanation(
 			riskScore: result.riskScore,
 			riskLevel: result.riskLevel,
 			waitMs: result.waitMs,
+			weeklyResetAtMs: result.weeklyResetAtMs,
 			reasons: result.reasons,
 			selected: recommendation.recommendedIndex === result.index,
 		})),
